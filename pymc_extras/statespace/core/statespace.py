@@ -371,6 +371,13 @@ class PyMCStateSpace:
                 'Use "standard" or "convergent".'
             )
 
+        if filter_type.lower() == "chandrasekhar" and not self.initializes_at_stationary_covariance:
+            raise ValueError(
+                'filter_type="chandrasekhar" requires the stationary initial state covariance, '
+                "P0 = solve_discrete_lyapunov(T, R Q R^T), such as stationary_initialization=True "
+                'in SARIMAX and VARMAX. Use filter_type="standard" for this model.'
+            )
+
         if smoother_type.lower() not in SMOOTHER_FACTORY.keys():
             raise NotImplementedError(
                 "The following are valid smoother types: "
@@ -647,6 +654,15 @@ class PyMCStateSpace:
     def n_timesteps(self) -> Variable:
         """Symbolic placeholder for the number of time steps in the data."""
         return self._n_timesteps_placeholder
+
+    @property
+    def initializes_at_stationary_covariance(self) -> bool:
+        """Whether the initial state covariance is the stationary one, ``P0 = solve_discrete_lyapunov(T, R Q R^T)``.
+
+        :class:`~pymc_extras.statespace.filters.ChandrasekharFilter` requires it. False unless a model
+        declares it.
+        """
+        return False
 
     @property
     def param_names(self) -> tuple[str, ...]:

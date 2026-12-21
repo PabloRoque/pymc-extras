@@ -1059,6 +1059,35 @@ def test_chandrasekhar_filter_rejects_time_varying_system_matrices(name):
         ChandrasekharFilter(time_varying_names=[name])
 
 
+@pytest.mark.parametrize(
+    "model_cls, kwargs, allowed",
+    [
+        ("SARIMAX", {"order": (1, 0, 1)}, True),
+        ("SARIMAX", {"order": (1, 0, 1), "stationary_initialization": False}, False),
+        (
+            "VARMAX",
+            {"order": (1, 1), "endog_names": ["a", "b"], "stationary_initialization": True},
+            True,
+        ),
+        ("VARMAX", {"order": (1, 1), "endog_names": ["a", "b"]}, False),
+        # ETS's stationary_initialization is the steady state R Q R^T, not the stationary covariance
+        ("ETS", {"order": ("A", "N", "N"), "endog_names": ["y"]}, False),
+    ],
+    ids=["SARIMAX", "SARIMAX-not-stationary", "VARMAX-stationary", "VARMAX-default", "ETS"],
+)
+def test_chandrasekhar_filter_requires_stationary_initialization(model_cls, kwargs, allowed):
+    """Models declare whether their P0 is the stationary covariance; the others raise when built."""
+    from pymc_extras.statespace import models
+
+    cls = getattr(models, f"Bayesian{model_cls}")
+    kwargs = {**kwargs, "filter_type": "chandrasekhar", "verbose": False}
+    if allowed:
+        cls(**kwargs)
+    else:
+        with pytest.raises(ValueError, match="requires the stationary initial state covariance"):
+            cls(**kwargs)
+
+
 @pytest.mark.parametrize("missing", [np.nan, MISSING_FILL], ids=["nan", "fill_value"])
 def test_chandrasekhar_filter_rejects_missing_data(missing, rng):
     m, p, n_shocks, n = 3, 2, 3, 30

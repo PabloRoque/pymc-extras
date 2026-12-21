@@ -275,6 +275,11 @@ class BayesianVARMAX(PyMCStateSpace):
             "sigma_obs": k_endog * self.measurement_error,
         }
 
+    @property
+    def initializes_at_stationary_covariance(self) -> bool:
+        """True with ``stationary_initialization``, which sets ``P0 = solve_discrete_lyapunov(T, R Q R^T)``."""
+        return self.stationary_initialization
+
     def set_parameters(self) -> Parameter | tuple[Parameter, ...] | None:
         k_endog = self.k_endog
         k_states = self.k_states

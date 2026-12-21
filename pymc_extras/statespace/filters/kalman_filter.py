@@ -1442,12 +1442,13 @@ class ChandrasekharFilter(BaseFilter):
 
     - Time-invariant ``T``, ``Z``, ``R``, ``H`` and ``Q``. The intercepts ``c`` and ``d`` may vary
       over time.
-    - A stationary initial covariance: ``P0`` must be ``solve_discrete_lyapunov(T, R @ Q @ R.T)``,
-      as with ``stationary_initialization=True`` in
-      :class:`~pymc_extras.statespace.models.BayesianSARIMAX` and
-      :class:`~pymc_extras.statespace.models.BayesianVARMAX`. This rules out models with
-      non-stationary components. The filter does not check it: with any other ``P0`` the
-      log-likelihood is wrong.
+    - A stationary initial covariance: ``P0`` must be ``solve_discrete_lyapunov(T, R @ Q @ R.T)``.
+      The filter does not check this; models declare it with
+      :attr:`~pymc_extras.statespace.core.PyMCStateSpace.initializes_at_stationary_covariance`,
+      as :class:`~pymc_extras.statespace.models.BayesianSARIMAX` and
+      :class:`~pymc_extras.statespace.models.BayesianVARMAX` do with
+      ``stationary_initialization=True``, and other models raise when built with this filter.
+      This rules out models with non-stationary components.
     - No missing observations.
 
     Time-varying system matrices and missing data raise :class:`ValueError` (missing values in
