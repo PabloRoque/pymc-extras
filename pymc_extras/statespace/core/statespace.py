@@ -42,6 +42,7 @@ from pymc_extras.statespace.core.properties import (
 )
 from pymc_extras.statespace.core.representation import PytensorRepresentation
 from pymc_extras.statespace.filters import (
+    ChandrasekharFilter,
     ConvergentFilter,
     DisturbanceSmoother,
     RTSSmoother,
@@ -81,6 +82,7 @@ FILTER_FACTORY = {
     "univariate": UnivariateFilter,
     "cholesky": SquareRootFilter,
     "convergent": ConvergentFilter,
+    "chandrasekhar": ChandrasekharFilter,
 }
 
 SMOOTHER_FACTORY = {

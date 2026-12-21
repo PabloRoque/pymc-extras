@@ -8,10 +8,12 @@ import pytensor.tensor as pt
 from pytensor.assumptions import assume
 from pytensor.compile.sharedvalue import SharedVariable
 from pytensor.graph.basic import Variable
+from pytensor.graph.replace import vectorize_graph
 from pytensor.raise_op import Assert
 from pytensor.scan.utils import until
 from pytensor.tensor import TensorConstant, TensorVariable
 from pytensor.tensor.linalg import solve_triangular
+from pytensor.tensor.shape import SpecifyShape
 
 from pymc_extras.statespace.filters.utilities import (
     PARAM_NAMES,
@@ -73,6 +75,26 @@ class BaseFilter(ABC):
         Apply any checks on validity of inputs. For most filters this is just the identity function.
         """
         return data, a0, P0, c, d, T, Z, R, H, Q
+
+    def _check_data(self, data):
+        """Reject data containing NaN or the missing-value sentinel, for filters that need complete data.
+
+        Raises with the filter's ``_MISSING_DATA_MSG``.
+
+        The statespace core replaces NaN with ``missing_fill_value`` before the filter runs, so the
+        sentinel must be rejected alongside NaN. Concrete data (shared/constant) is checked at build
+        time. Shared data can be replaced after the build, so it gets the same runtime
+        :class:`~pytensor.raise_op.Assert` as fully symbolic data.
+        """
+        sentinel = self.missing_fill_value
+        if isinstance(data, SharedVariable | TensorConstant):
+            arr = data.get_value() if isinstance(data, SharedVariable) else data.data
+            if np.isnan(arr).any() or (arr == sentinel).any():
+                raise ValueError(self._MISSING_DATA_MSG)
+        if isinstance(data, TensorConstant):
+            return data
+        missing = missing_mask(data, sentinel)
+        return Assert(self._MISSING_DATA_MSG)(data, pt.all(pt.bitwise_not(missing)))
 
     @staticmethod
     def add_check_on_time_varying_shapes(
@@ -978,24 +1000,6 @@ class ConvergentFilter(StandardFilter):
             tol = 1e-10 if pytensor.config.floatX.endswith("64") else 1e-6
         self.tol = tol
 
-    def _check_data(self, data):
-        """Reject data containing NaN or the missing-value sentinel.
-
-        The statespace core replaces NaN with ``missing_fill_value`` before the filter runs, so the
-        sentinel must be rejected alongside NaN. Concrete data (shared/constant) is checked at build
-        time. Shared data can be replaced after the build, so it gets the same runtime
-        :class:`~pytensor.raise_op.Assert` as fully symbolic data.
-        """
-        sentinel = self.missing_fill_value
-        if isinstance(data, SharedVariable | TensorConstant):
-            arr = data.get_value() if isinstance(data, SharedVariable) else data.data
-            if np.isnan(arr).any() or (arr == sentinel).any():
-                raise ValueError(self._MISSING_DATA_MSG)
-        if isinstance(data, TensorConstant):
-            return data
-        missing = missing_mask(data, sentinel)
-        return Assert(self._MISSING_DATA_MSG)(data, pt.all(pt.bitwise_not(missing)))
-
     def _kalman_step(self, y, a, P, c, d, T, Z, R, H, Q):
         a_filt, P_filt, ll = self.update(
             a=a, P=P, y=y, d=d, Z=Z, H=H, nan_mask=pt.zeros((dim_of(Z, -2),), dtype=bool)
@@ -1121,6 +1125,214 @@ class ConvergentFilter(StandardFilter):
         )
         return self._assemble_outputs(
             results=(a_filt, a_hat, P_filt, P_hat, ll[..., None]),
+            data=data,
+            a0=a0,
+            P0=P0,
+            d=d,
+            Z=Z,
+            H=H,
+            k_states=k_states,
+            k_endog=k_endog,
+        )
+
+
+class ChandrasekharFilter(StandardFilter):
+    r"""Kalman filter through the Chandrasekhar recursions, for stationary time-invariant models.
+
+    The Kalman filter updates the predicted state covariance :math:`P_t` with the Riccati
+    recursion, a ``k_states x k_states`` problem at every step. For a time-invariant system started
+    from its stationary covariance, the increments :math:`P_{t+1} - P_t` have rank at most
+    ``k_endog``: they factor as :math:`W_t M_t W_t^T`, with ``W_t`` of shape
+    ``k_states x k_endog``. The Chandrasekhar recursions [1]_ [2]_ update ``W_t``, ``M_t``, the
+    gain and the innovation covariance directly, so the covariance is never formed and each step
+    costs :math:`O(k_{states}^2 k_{endog})` instead of the Riccati update's :math:`O(k_{states}^3)`.
+    The log-likelihood is the same as :class:`StandardFilter`'s, up to the jitter.
+
+    The recursions require, as in statsmodels [3]_:
+
+    - Time-invariant ``T``, ``Z``, ``R``, ``H`` and ``Q``. The intercepts ``c`` and ``d`` may vary
+      over time.
+    - A stationary initial covariance: ``P0`` must be ``solve_discrete_lyapunov(T, R @ Q @ R.T)``,
+      as with ``stationary_initialization=True`` in
+      :class:`~pymc_extras.statespace.models.BayesianSARIMAX` and
+      :class:`~pymc_extras.statespace.models.BayesianVARMAX`. This rules out models with
+      non-stationary components. The filter does not check it: with any other ``P0`` the
+      log-likelihood is wrong.
+    - No missing observations.
+
+    Time-varying system matrices and missing data raise :class:`ValueError` (missing values in
+    symbolic data raise at run time, except on JAX, which skips run-time assertions); use
+    :class:`StandardFilter` for those models.
+
+    The predicted covariances are rebuilt from the increments outside the recursion, and the
+    filtered states and covariances from them with :meth:`StandardFilter.update`, so a graph that
+    only needs the log-likelihood, such as the one sampled by :func:`pymc.sample`, never computes
+    them.
+
+    Parameters
+    ----------
+    use_joseph_form : bool, optional
+        Covariance update form for the filtered covariances. See :class:`StandardFilter`.
+        Default False.
+
+    References
+    ----------
+    .. [1] Morf, M., Sidhu, G. S., and Kailath, T. 1974. Some new algorithms for recursive
+       estimation in constant, linear, discrete-time systems. IEEE Transactions on Automatic
+       Control 19 (4): 315-23.
+    .. [2] Herbst, E. 2015. Using the "Chandrasekhar Recursions" for Likelihood Evaluation of DSGE
+       Models. Computational Economics 45 (4): 693-705.
+    .. [3] https://www.statsmodels.org/stable/examples/notebooks/generated/statespace_chandrasekhar.html
+
+    Examples
+    --------
+    Models select the filter with ``filter_type="chandrasekhar"``. A seasonal ARMA, which
+    :class:`~pymc_extras.statespace.models.BayesianSARIMAX` initializes at its stationary covariance
+    by default (no differencing allowed):
+
+    .. code:: python
+
+        import pymc_extras.statespace as pmss
+
+        ss_mod = pmss.BayesianSARIMAX(
+            order=(2, 0, 1), seasonal_order=(1, 0, 1, 12), filter_type="chandrasekhar"
+        )
+
+    :class:`~pymc_extras.statespace.models.BayesianVARMAX` needs the stationary initialization
+    requested explicitly:
+
+    .. code:: python
+
+        ss_mod = pmss.BayesianVARMAX(
+            order=(1, 1),
+            endog_names=["y1", "y2", "y3"],
+            stationary_initialization=True,
+            filter_type="chandrasekhar",
+        )
+    """
+
+    _MISSING_DATA_MSG = (
+        "ChandrasekharFilter does not support missing data in the observation series. "
+        "Use StandardFilter for data with missing values."
+    )
+
+    def __init__(
+        self,
+        time_varying_names: Iterable[str] = (),
+        cov_jitter: float | None = None,
+        missing_fill_value: float | None = None,
+        use_joseph_form: bool = False,
+    ):
+        super().__init__(
+            time_varying_names=time_varying_names,
+            cov_jitter=cov_jitter,
+            missing_fill_value=missing_fill_value,
+            use_joseph_form=use_joseph_form,
+        )
+        varying = sorted(set(self.seq_names) - {"c", "d"})
+        if varying:
+            raise ValueError(
+                "ChandrasekharFilter requires time-invariant T, Z, R, H and Q (the intercepts may "
+                f"vary); got time-varying: {varying}. Use StandardFilter instead."
+            )
+
+    def build_graph(self, data, a0, P0, c, d, T, Z, R, H, Q) -> list[TensorVariable]:
+        """Construct the filter graph. See :class:`ChandrasekharFilter` for the requirements."""
+        data = self._check_data(data)
+        data, a0, P0, *params = self.check_params(data, a0, P0, c, d, T, Z, R, H, Q)
+        k_states, k_endog = dim_of(a0, 0), dim_of(Z, -2)
+        data = pt.specify_shape(data, (data.type.shape[0], k_endog))
+        sequences = [
+            p for p, name in zip(params, PARAM_NAMES, strict=True) if name in self.seq_names
+        ]
+        non_sequences = [
+            p for p, name in zip(params, PARAM_NAMES, strict=True) if name in self.non_seq_names
+        ]
+        if len(sequences) > 0:
+            sequences = self.add_check_on_time_varying_shapes(data, sequences)
+        c, d, T, Z, R, H, Q = params
+
+        G0 = P0 @ Z.mT
+        F0 = Z @ G0 + stabilize(H, self.cov_jitter)
+        L0 = pt.linalg.cholesky(F0, lower=True)
+        K0 = pt.linalg.cho_solve((L0, True), (T @ G0).mT).mT
+        n_seq = len(sequences)
+
+        def step(y, *args):
+            seqs, (a, L, K, W, M), non_seqs = (
+                args[:n_seq],
+                args[n_seq : n_seq + 5],
+                args[n_seq + 5 :],
+            )
+            # unpack_args expects the (a, P) carry of the standard filter; the recursion carries its
+            # own state, so pass placeholders in those two slots.
+            _, _, _, c, d, T, Z, *_ = self.unpack_args([y, *seqs, None, None, *non_seqs])
+            # Gradients through Cholesky lose static shapes. A SpecifyShape node on each carried
+            # state with a fully known shape (the Op itself: `specify_shape` skips shapes the type
+            # already has) passes that shape to the state's gradient, which scan requires to match
+            # the state's type. This is a workaround until PyTensor keeps the static shapes.
+            a, L, K, W, M = (
+                SpecifyShape()(x, *x.type.shape) if None not in x.type.shape else x
+                for x in (a, L, K, W, M)
+            )
+            F = L @ L.mT
+            v = y - (d + Z @ a)
+            F_inv_v = pt.linalg.cho_solve((L, True), v)
+            ll = -0.5 * (k_endog * MVN_CONST + 2 * pt.log(pt.diag(L)).sum() + (v * F_inv_v).sum())
+            a_next = T @ a + K @ v + c
+
+            # P_{t+1} - P_t = W M W^T: update the factors, the gain and F without forming P.
+            # M is symmetric, so M (Z W)^T serves every product of M with Z W.
+            ZW, TW = Z @ W, T @ W
+            MZWt = M @ ZW.mT
+            F_next = F + ZW @ MZWt
+            L_next = pt.linalg.cholesky(F_next, lower=True)
+            K_next = pt.linalg.cho_solve((L_next, True), (K @ F + TW @ MZWt).mT).mT
+            M_next = M + MZWt @ pt.linalg.cho_solve((L, True), MZWt.mT)
+            W_next = TW - K_next @ ZW
+            new = (a_next, L_next, K_next, W_next, M_next)
+            return (
+                *(pt.specify_shape(x, s.type.shape) for x, s in zip(new, (a, L, K, W, M))),
+                ll,
+            )
+
+        (a_next, _, _, W_next, M_next, loglike_obs) = pytensor.scan(
+            step,
+            sequences=[data, *sequences],
+            outputs_info=[a0, L0, K0, K0, -F0, None],
+            non_sequences=non_sequences,
+            name="forward_kalman_pass",
+            strict=False,
+            return_updates=False,
+        )
+
+        # The predicted covariances, rebuilt from the increments, and the filtered states and
+        # covariances from them with the standard update. Only forecasting and the filter outputs
+        # need them, so they drop out of a graph that only needs the log-likelihood.
+        W = pt.concatenate([K0[None], W_next[:-1]], axis=0)
+        M = pt.concatenate([-F0[None], M_next[:-1]], axis=0)
+        predicted_covs_next = P0 + pt.cumsum(W @ M @ W.mT, axis=0)  # P_{t+1}, as a scan returns it
+        predicted_covs = pt.concatenate([P0[None], predicted_covs_next[:-1]], axis=0)
+        predicted_states = pt.concatenate([a0[None], a_next[:-1]], axis=0)
+
+        a_t, P_t, y_t = a0.type(), P0.type(), data[0].type()
+        d_t = d[0].type() if "d" in self.seq_names else d
+        a_filt, P_filt, _ = self.update(
+            a=a_t, P=P_t, y=y_t, d=d_t, Z=Z, H=H, nan_mask=pt.zeros((k_endog,), dtype=bool)
+        )
+        replace = {a_t: predicted_states, P_t: predicted_covs, y_t: data}
+        if "d" in self.seq_names:
+            replace[d_t] = d
+        filtered_states, filtered_covs = vectorize_graph([a_filt, P_filt], replace=replace)
+
+        return self._assemble_outputs(
+            results=(
+                filtered_states,
+                a_next,
+                filtered_covs,
+                predicted_covs_next,
+                loglike_obs[..., None],
+            ),
             data=data,
             a0=a0,
             P0=P0,
