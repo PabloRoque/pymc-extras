@@ -83,6 +83,32 @@ def test_use_joseph_form_raises_for_filters_without_it(filter_type):
         )
 
 
+@pytest.mark.parametrize(
+    "model_cls, kwargs, allowed",
+    [
+        (BayesianSARIMAX, {"order": (1, 0, 1)}, True),
+        (BayesianSARIMAX, {"order": (1, 0, 1), "stationary_initialization": False}, False),
+        (
+            BayesianVARMAX,
+            {"order": (1, 1), "endog_names": ["a", "b"], "stationary_initialization": True},
+            True,
+        ),
+        (BayesianVARMAX, {"order": (1, 1), "endog_names": ["a", "b"]}, False),
+        # ETS's stationary_initialization is the steady state R Q R^T, not the stationary covariance
+        (BayesianETS, {"order": ("A", "N", "N"), "endog_names": ["y"]}, False),
+    ],
+    ids=["SARIMAX", "SARIMAX-not-stationary", "VARMAX-stationary", "VARMAX-default", "ETS"],
+)
+def test_chandrasekhar_filter_requires_stationary_initialization(model_cls, kwargs, allowed):
+    """Models declare whether their P0 is the stationary covariance; the others raise when built."""
+    kwargs = {**kwargs, "filter_type": "chandrasekhar", "verbose": False}
+    if allowed:
+        model_cls(**kwargs)
+    else:
+        with pytest.raises(ValueError, match="requires the stationary initial state covariance"):
+            model_cls(**kwargs)
+
+
 def test_unpack_matrices(rng):
     p, m, r, n = 2, 5, 1, 10
     data, *inputs = make_test_inputs(p, m, r, n, rng, missing_data=0)

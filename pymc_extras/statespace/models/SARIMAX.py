@@ -369,6 +369,11 @@ class BayesianSARIMAX(PyMCStateSpace):
             use_joseph_form=use_joseph_form,
         )
 
+    @property
+    def initializes_at_stationary_covariance(self) -> bool:
+        """True with ``stationary_initialization``, which sets ``P0 = solve_discrete_lyapunov(T, R Q R^T)``."""
+        return self.stationary_initialization
+
     def set_parameters(self) -> Parameter | tuple[Parameter, ...] | None:
         k_states = self.k_states
         parameters = []
