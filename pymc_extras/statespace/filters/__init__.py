@@ -5,6 +5,7 @@ from pymc_extras.statespace.filters.distributions import (
     SimulationSmoother,
 )
 from pymc_extras.statespace.filters.kalman_filter import (
+    ChandrasekharFilter,
     ConvergentFilter,
     SquareRootFilter,
     StandardFilter,
@@ -16,6 +17,7 @@ from pymc_extras.statespace.filters.kalman_smoother import (
 )
 
 __all__ = [
+    "ChandrasekharFilter",
     "ConvergentFilter",
     "DisturbanceSmoother",
     "LinearGaussianStateSpace",

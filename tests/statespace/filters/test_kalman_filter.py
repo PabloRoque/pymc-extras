@@ -9,6 +9,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 from pymc_extras.statespace.filters import (
+    ChandrasekharFilter,
     DisturbanceSmoother,
     RTSSmoother,
     SquareRootFilter,
@@ -951,3 +952,148 @@ def test_convergent_filter_keeps_float32_without_static_shapes():
         *_, ll_obs = ConvergentFilter().build_graph(*inputs)
 
     assert ll_obs.dtype == "float32"
+
+
+# -------------------- ChandrasekharFilter --------------------
+
+CHANDRA_INPUT_NAMES = ["a0", "c", "d", "T", "Z", "R", "H", "Q"]
+# Filter outputs, the summed log-likelihood, then its gradients (d_H and d_Q compare symmetric parts)
+CHANDRA_RESULT_NAMES = [
+    *output_names[:2],
+    "observed_states",
+    *output_names[3:5],
+    "observed_covs",
+    "ll_obs",
+    "loss",
+    *(f"d_{name}" for name in CHANDRA_INPUT_NAMES),
+]
+
+
+def _compile_with_stationary_P0(kfilter, method, c_ndim=1, d_ndim=1):
+    """Compile every output, the loss and its gradients, with P0 = solve_discrete_lyapunov(T, RQR')."""
+    data = pt.matrix("data")
+    a0 = pt.vector("a0")
+    c = pt.tensor("c", shape=(None,) * c_ndim)
+    d = pt.tensor("d", shape=(None,) * d_ndim)
+    T, Z, R, H, Q = (pt.matrix(name) for name in ("T", "Z", "R", "H", "Q"))
+    P0 = pt.linalg.solve_discrete_lyapunov(T, R @ Q @ R.T, method=method)
+    outputs = kfilter.build_graph(data, a0, P0, c, d, T, Z, R, H, Q)
+    inputs = [a0, c, d, T, Z, R, H, Q]
+    loss = outputs[-1].sum()
+    return pytensor.function(
+        [data, *inputs], [*outputs, loss, *pt.grad(loss, inputs)], on_unused_input="ignore"
+    )
+
+
+class TestChandrasekharFilter:
+    """Compare ChandrasekharFilter with StandardFilter on stationary systems."""
+
+    @pytest.mark.parametrize("method", ["bilinear", "direct"])
+    @pytest.mark.parametrize(
+        "m,p,n_shocks,n",
+        [(5, 1, 5, 100), (5, 2, 3, 100), (10, 3, 10, 200)],
+        ids=["univariate", "small", "medium"],
+    )
+    def test_matches_standard(self, m, p, n_shocks, n, method, rng):
+        """Every filter output, the log-likelihood and its gradients match StandardFilter."""
+        data, a0, _, c, d, T, Z, R, H, Q = _make_stationary_system(m, p, n_shocks, n, rng)
+        vals = [data, a0, c, d, T, Z, R, H, Q]
+        expected = _compile_with_stationary_P0(StandardFilter(), method)(*vals)
+        result = _compile_with_stationary_P0(ChandrasekharFilter(), method)(*vals)
+
+        assert_results_match(
+            expected, result, CHANDRA_RESULT_NAMES, err_prefix="ChandrasekharFilter "
+        )
+
+    def test_time_varying_intercepts_match_standard(self, rng):
+        """The intercepts may vary over time; the recursions only need constant system matrices."""
+        m, p, n_shocks, n = 4, 2, 4, 80
+        data, a0, _, _, _, T, Z, R, H, Q = _make_stationary_system(m, p, n_shocks, n, rng)
+        c = (rng.standard_normal((n, m)) * 0.05).astype(floatX)
+        d = (rng.standard_normal((n, p)) * 0.05).astype(floatX)
+        vals = [data, a0, c, d, T, Z, R, H, Q]
+        names = ["state_intercept", "obs_intercept"]
+        expected = _compile_with_stationary_P0(
+            StandardFilter(time_varying_names=names), "bilinear", 2, 2
+        )(*vals)
+        result = _compile_with_stationary_P0(
+            ChandrasekharFilter(time_varying_names=names), "bilinear", 2, 2
+        )(*vals)
+
+        assert_results_match(
+            expected, result, CHANDRA_RESULT_NAMES, err_prefix="ChandrasekharFilter "
+        )
+
+
+def test_chandrasekhar_filter_jax(rng):
+    """The filter runs on JAX: outputs, log-likelihood and gradients match the default mode.
+
+    The recursion is a plain scan, unlike ConvergentFilter's early-stopping one.
+    """
+    pytest.importorskip("jax")
+    from pymc.sampling.jax import get_jaxified_graph
+
+    m, p, n_shocks, n = 4, 1, 2, 30
+    data, a0, _, c, d, T, Z, R, H, Q = _make_stationary_system(m, p, n_shocks, n, rng)
+    data_ = pt.tensor("data", shape=data.shape)
+    inputs = [
+        pt.tensor(name, shape=v.shape)
+        for name, v in zip(CHANDRA_INPUT_NAMES, [a0, c, d, T, Z, R, H, Q])
+    ]
+    a0_, c_, d_, T_, Z_, R_, H_, Q_ = inputs
+    P0 = pt.linalg.solve_discrete_lyapunov(T_, R_ @ Q_ @ R_.T)
+    outputs = ChandrasekharFilter().build_graph(data_, a0_, P0, c_, d_, T_, Z_, R_, H_, Q_)
+    loss = outputs[-1].sum()
+    results = [*outputs, loss, *pt.grad(loss, inputs)]
+    vals = [data, a0, c, d, T, Z, R, H, Q]
+
+    jax_results = get_jaxified_graph([data_, *inputs], results)(*vals)
+    pt_results = pytensor.function([data_, *inputs], results)(*vals)
+
+    assert_results_match(pt_results, jax_results, CHANDRA_RESULT_NAMES, err_prefix="JAX ")
+
+
+@pytest.mark.parametrize("name", ["transition", "design", "selection", "obs_cov", "state_cov"])
+def test_chandrasekhar_filter_rejects_time_varying_system_matrices(name):
+    with pytest.raises(ValueError, match="time-invariant"):
+        ChandrasekharFilter(time_varying_names=[name])
+
+
+@pytest.mark.parametrize("missing", [np.nan, MISSING_FILL], ids=["nan", "fill_value"])
+def test_chandrasekhar_filter_rejects_missing_data(missing, rng):
+    m, p, n_shocks, n = 3, 2, 3, 30
+    data, a0, _, c, d, T, Z, R, H, Q = (
+        pt.as_tensor_variable(v) for v in _make_stationary_system(m, p, n_shocks, n, rng)
+    )
+    data_np = data.data.copy()
+    data_np[5, 0] = missing
+    P0 = pt.linalg.solve_discrete_lyapunov(T, R @ Q @ R.T)
+    with pytest.raises(ValueError, match="missing data"):
+        ChandrasekharFilter().build_graph(
+            pt.as_tensor_variable(pytensor.shared(data_np)), a0, P0, c, d, T, Z, R, H, Q
+        )
+
+
+def test_chandrasekhar_filter_gradient_compiles_with_static_shapes(rng):
+    """With static shapes, as models give, the gradient through Cholesky must not lose the static
+    shapes of the carried 1 x 1 states: the mismatch aborts the rewrites of the backward scan,
+    leaving ops that Numba runs in object mode (a warning, so an error here) at every step."""
+    pytest.importorskip("numba")
+    m, p, n_shocks, n = 3, 1, 2, 40
+    data, a0, _, c, d, T, Z, R, H, Q = _make_stationary_system(m, p, n_shocks, n, rng)
+    vals = [a0, c, d, T, Z, R, H, Q]
+    inputs = [pt.tensor(name, shape=v.shape) for name, v in zip(CHANDRA_INPUT_NAMES, vals)]
+    a0_, c_, d_, T_, Z_, R_, H_, Q_ = inputs
+    P0 = pt.linalg.solve_discrete_lyapunov(T_, R_ @ Q_ @ R_.T)
+    data_ = pt.tensor("data", shape=data.shape)
+
+    results = {}
+    for kfilter in (StandardFilter(), ChandrasekharFilter()):
+        loss = kfilter.build_graph(data_, a0_, P0, c_, d_, T_, Z_, R_, H_, Q_)[-1].sum()
+        fn = pytensor.function([data_, *inputs], [loss, *pt.grad(loss, inputs)], mode="NUMBA")
+        results[type(kfilter).__name__] = fn(data, *vals)
+
+    names = ["loss", *(f"d_{name}" for name in CHANDRA_INPUT_NAMES)]
+    assert_results_match(
+        results["StandardFilter"], results["ChandrasekharFilter"], names, err_prefix="NUMBA "
+    )
